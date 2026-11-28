@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>BELLONTIS BT GIF & CAM</title>
+  <style>
+    * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body {
+      margin: 0; padding: 14px; background: #0f0e17; color: #fffffe;
+      display: flex; flex-direction: column; align-items: center; gap: 12px;
+    }
+    h2 { margin: 2px 0; color: #ff8906; font-size: 19px; letter-spacing: 1px; }
+    .card {
+      width: 100%; max-width: 380px; background: #1a1829; border: 1px solid #3c2a78;
+      border-radius: 16px; padding: 12px; display: flex; flex-direction: column; gap: 9px;
+    }
+    .preview-box {
+      width: 220px; height: 220px; margin: 0 auto; background: #000;
+      border: 2px solid #7f5af0; border-radius: 12px; overflow: hidden;
+      display: flex; align-items: center; justify-content: center;
+    }
+    canvas { width: 220px; height: 220px; image-rendering: pixelated; }
+    button, .file-btn, select {
+      width: 100%; padding: 12px; border: none; border-radius: 12px;
+      font-size: 14px; font-weight: 700; cursor: pointer; text-align: center;
+    }
+    button:active, .file-btn:active { transform: scale(0.98); }
+    .btn-bt { background: #7f5af0; color: #fff; }
+    .btn-bt.connected { background: #2cb67d; color: #0f0e17; }
+    .btn-file { background: #242138; color: #ff8906; border: 1px solid #ff8906; display: block; }
+    .btn-cam { background: #e53170; color: #fff; }
+    .btn-stop { background: #333; color: #ccc; }
+    select { background: #242138; color: #fffffe; border: 1px solid #3c2a78; }
+    .row { display: flex; gap: 8px; }
+    .status { font-size: 12px; color: #94a1b2; text-align: center; min-height: 16px; }
+    input[type="file"] { display: none; }
+    video { display: none; }
+  </style>
+</head>
+<body>
+
+  <h2>BELLONTIS BT TURBO</h2>
+
+  <div class="card">
+    <button id="btnConnect" class="btn-bt">1. Подключить BELLONTIS-TV</button>
+    <div id="status" class="status">Отключено. Открой BT GIF на часах.</div>
+  </div>
+
+  <div class="preview-box">
+    <canvas id="cv" width="80" height="80"></canvas>
+  </div>
+
+  <div class="card">
+    <select id="resSelect">
+      <option value="64">64×64 — Турбо (20–30 FPS для GIF/Камеры)</option>
+      <option value="80" selected>80×80 — Баланс (12–18 FPS, чётче)</option>
+      <option value="120">120×120 — Макс. качество (для фото)</option>
+    </select>
+
+    <label class="btn-file file-btn">
+      2. Выбрать Картинку или GIF
+      <input type="file" id="fileInput" accept="image/*">
+    </label>
+
+    <div class="row">
+      <button id="btnCamBack" class="btn-cam">Камера (Задняя)</button>
+      <button id="btnCamFront" class="btn-cam">Селфи</button>
+    </div>
+    <button id="btnStop" class="btn-stop">Остановить трансляцию</button>
+  </div>
+
+  <video id="vid" autoplay playsinline muted></video>
+
+<script>
+const SERVICE_UUID = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
+const CHAR_UUID    = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+
+let bleChar = null;
+let isSending = false;
+let streamActive = false;
+let camStream = null;
+let loopHandle = null;
+
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d', { willReadFrequently: true });
+const statusEl = document.getElementById('status');
+const btnConnect = document.getElementById('btnConnect');
+const resSelect = document.getElementById('resSelect');
+const vid = document.getElementById('vid');
+
+function setStatus(txt) { statusEl.textContent = txt; }
+
+function getTargetSize() {
+  const s = parseInt(resSelect.value, 10) || 80;
+  if (cv.width !== s || cv.height !== s) {
+    cv.width = s;
+    cv.height = s;
+  }
+  return s;
+}
+
+btnConnect.onclick = async () => {
+  try {
+    if (!('bluetooth' in navigator)) {
+      setStatus('Web Bluetooth недоступен. Открой в Chrome.');
+      return;
+    }
+    setStatus('Поиск BELLONTIS-TV...');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: 'BELLONTIS-TV' }],
+      optionalServices: [SERVICE_UUID]
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      bleChar = null;
+      btnConnect.classList.remove('connected');
+      btnConnect.textContent = '1. Подключить BELLONTIS-TV';
+      setStatus('Устройство отключено');
+    });
+    setStatus('Подключение...');
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    bleChar = await service.getCharacteristic(CHAR_UUID);
+    btnConnect.classList.add('connected');
+    btnConnect.textContent = 'Подключено: BELLONTIS-TV';
+    setStatus('Готово! Выбери GIF, фото или камеру.');
+  } catch (e) {
+    setStatus('Ошибка: ' + e.message);
+  }
+};
+
+function stopAll() {
+  streamActive = false;
+  if (loopHandle) {
+    clearTimeout(loopHandle);
+    cancelAnimationFrame(loopHandle);
+    loopHandle = null;
+  }
+  if (camStream) {
+    camStream.getTracks().forEach(t => t.stop());
+    camStream = null;
+  }
+}
+
+document.getElementById('btnStop').onclick = () => {
+  stopAll();
+  setStatus('Трансляция остановлена');
+};
+
+function drawCenterCrop(source, sw, sh, size) {
+  const crop = Math.min(sw, sh);
+  const sx = (sw - crop) / 2;
+  const sy = (sh - crop) / 2;
+  ctx.drawImage(source, sx, sy, crop, crop, 0, 0, size, size);
+}
+
+// Упаковка текущего canvas в RGB565 (Big-Endian)
+function packCanvasRgb565(size) {
+  const imgData = ctx.getImageData(0, 0, size, size).data;
+  const buf = new Uint8Array(size * size * 2);
+  let p = 0;
+  for (let i = 0; i < imgData.length; i += 4) {
+    const r = imgData[i];
+    const g = imgData[i + 1];
+    const b = imgData[i + 2];
+    const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+    buf[p++] = (rgb565 >> 8) & 0xFF;
+    buf[p++] = rgb565 & 0xFF;
+  }
+  return buf;
+}
+
+// Быстрая отправка готового RGB565-буфера по BLE
+async function sendRgb565Buffer(buf, size) {
+  if (!bleChar || isSending) return;
+  isSending = true;
+  try {
+    // 6-байтовый заголовок: "FRAM" + W + H
+    await bleChar.writeValueWithoutResponse(new Uint8Array([70, 82, 65, 77, size, size]));
+
+    const CHUNK = 480;
+    let pktCount = 0;
+    for (let offset = 0; offset < buf.length; offset += CHUNK) {
+      const slice = buf.subarray(offset, offset + CHUNK);
+      await bleChar.writeValueWithoutResponse(slice);
+      pktCount++;
+      // Микро-уступка каждые 6 пакетов, чтобы не переполнять очередь GATT на Android
+      if (pktCount % 6 === 0) {
+        await new Promise(r => setTimeout(r, 2));
+      }
+    }
+  } catch (e) {
+    console.warn('BLE err:', e);
+  } finally {
+    isSending = false;
+  }
+}
+
+// Загрузка картинок и GIF с реальным таймингом и пропуском кадров
+document.getElementById('fileInput').onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  stopAll();
+
+  if (file.type === 'image/gif' && 'ImageDecoder' in window) {
+    try {
+      setStatus('Декодирование GIF...');
+      const buffer = await file.arrayBuffer();
+      const decoder = new ImageDecoder({ data: buffer, type: 'image/gif' });
+      await decoder.tracks.ready;
+      const frameCount = decoder.tracks.selectedTrack.frameCount;
+
+      // Предварительно собираем тайминги и RGB565-кадры для мгновенной отдачи без лагов
+      let currentSize = getTargetSize();
+      const frames = [];
+      let totalDurationMs = 0;
+
+      for (let i = 0; i < frameCount; i++) {
+        const res = await decoder.decode({ frameIndex: i });
+        drawCenterCrop(res.image, res.image.displayWidth, res.image.displayHeight, currentSize);
+        const durMs = Math.max(16, (res.image.duration || 100000) / 1000);
+        res.image.close();
+
+        frames.push({
+          startMs: totalDurationMs,
+          endMs: totalDurationMs + durMs,
+          rgb565: packCanvasRgb565(currentSize),
+          imgData: ctx.getImageData(0, 0, currentSize, currentSize)
+        });
+        totalDurationMs += durMs;
+      }
+
+      if (totalDurationMs <= 0) totalDurationMs = frameCount * 50;
+      streamActive = true;
+      const startTime = performance.now();
+      let lastSentIdx = -1;
+      let sentFrames = 0;
+      let fpsTimer = performance.now();
+
+      const stepGif = async () => {
+        if (!streamActive) return;
+
+        // Если пользователь сменил разрешение на лету — перезапускаем выбор
+        if (getTargetSize() !== currentSize) {
+          document.getElementById('fileInput').dispatchEvent(new Event('change'));
+          return;
+        }
+
+        // Вычисляем какой кадр должен показываться в ЭТУ миллисекунду
+        const elapsed = (performance.now() - startTime) % totalDurationMs;
+        let targetIdx = 0;
+        for (let i = 0; i < frames.length; i++) {
+          if (elapsed >= frames[i].startMs && elapsed < frames[i].endMs) {
+            targetIdx = i;
+            break;
+          }
+        }
+
+        // Показываем на превью в телефоне всегда плавно
+        ctx.putImageData(frames[targetIdx].imgData, 0, 0);
+
+        // На часы шлём только если BLE свободен и кадр сменился (лишние кадры пропускаются!)
+        if (bleChar && !isSending && targetIdx !== lastSentIdx) {
+          lastSentIdx = targetIdx;
+          sendRgb565Buffer(frames[targetIdx].rgb565, currentSize).then(() => {
+            sentFrames++;
+            const now = performance.now();
+            if (now - fpsTimer >= 1000) {
+              setStatus(`GIF ${currentSize}×${currentSize} | На часы: ${sentFrames} FPS`);
+              sentFrames = 0;
+              fpsTimer = now;
+            }
+          });
+        }
+
+        loopHandle = requestAnimationFrame(stepGif);
+      };
+
+      setStatus(`GIF (${frameCount} к.) запущен!`);
+      loopHandle = requestAnimationFrame(stepGif);
+      return;
+    } catch (err) {
+      console.warn('ImageDecoder fallback:', err);
+    }
+  }
+
+  // Обычная статичная картинка -> автоматически ставим 120x120 для чёткости
+  resSelect.value = '120';
+  const size = getTargetSize();
+  const img = new Image();
+  img.onload = async () => {
+    drawCenterCrop(img, img.width, img.height, size);
+    setStatus('Отправка фото 120×120...');
+    const buf = packCanvasRgb565(size);
+    await sendRgb565Buffer(buf, size);
+    setStatus('Фото отправлено (120×120)!');
+    URL.revokeObjectURL(img.src);
+  };
+  img.src = URL.createObjectURL(file);
+};
+
+// Камера: захватывает самый свежий кадр сразу после отправки предыдущего (максимум FPS без лага)
+async function startCamera(facingMode) {
+  stopAll();
+  try {
+    setStatus('Запуск камеры...');
+    camStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: facingMode, width: { ideal: 240 }, height: { ideal: 240 }, frameRate: { ideal: 30 } },
+      audio: false
+    });
+    vid.srcObject = camStream;
+    await vid.play();
+    streamActive = true;
+
+    let sentFrames = 0;
+    let fpsTimer = performance.now();
+
+    const loopCam = async () => {
+      if (!streamActive) return;
+      const size = getTargetSize();
+      if (vid.videoWidth > 0) {
+        drawCenterCrop(vid, vid.videoWidth, vid.videoHeight, size);
+        if (bleChar && !isSending) {
+          const buf = packCanvasRgb565(size);
+          await sendRgb565Buffer(buf, size);
+          sentFrames++;
+          const now = performance.now();
+          if (now - fpsTimer >= 1000) {
+            setStatus(`Камера ${size}×${size} | ${sentFrames} FPS`);
+            sentFrames = 0;
+            fpsTimer = now;
+          }
+        }
+      }
+      if (streamActive) loopHandle = requestAnimationFrame(loopCam);
+    };
+    loopHandle = requestAnimationFrame(loopCam);
+  } catch (e) {
+    setStatus('Нет доступа к камере: ' + e.message);
+  }
+}
+
+document.getElementById('btnCamBack').onclick = () => startCamera('environment');
+document.getElementById('btnCamFront').onclick = () => startCamera('user');
+</script>
+</body>
+</html>
