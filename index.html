@@ -31,7 +31,8 @@
     .btn-file { background: #242138; color: #ff8906; border: 1px solid #ff8906; display: block; }
     .btn-cam { background: #e53170; color: #fff; }
     .btn-stop { background: #333; color: #ccc; }
-    select { background: #242138; color: #fffffe; border: 1px solid #3c2a78; }
+    select { background: #242138; color: #fffffe; border: 1px solid #3c2a78; text-align: left; }
+    .label-small { font-size: 11px; color: #94a1b2; margin-bottom: -4px; padding-left: 2px; }
     .row { display: flex; gap: 8px; }
     .status { font-size: 12px; color: #94a1b2; text-align: center; min-height: 16px; }
     input[type="file"] { display: none; }
@@ -52,10 +53,23 @@
   </div>
 
   <div class="card">
+    <div class="label-small">Разрешение / качество</div>
     <select id="resSelect">
-      <option value="64">64×64 — Турбо (20–30 FPS для GIF/Камеры)</option>
-      <option value="80" selected>80×80 — Баланс (12–18 FPS, чётче)</option>
-      <option value="120">120×120 — Макс. качество (для фото)</option>
+      <option value="16">16×16 — Ультра-пиксель</option>
+      <option value="32">32×32 — Ретро-спрайт</option>
+      <option value="64">64×64 — Турбо (20–30 FPS)</option>
+      <option value="80" selected>80×80 — Баланс (12–18 FPS)</option>
+      <option value="120">120×120 — Высокое</option>
+      <option value="160">160×160 — Максимум RAM чипа</option>
+      <option value="240">240×240 — Суперсэмплинг → 160×160</option>
+      <option value="480">480×480 — Даунскейл → 160×160</option>
+    </select>
+
+    <div class="label-small">Режим вписывания кадра</div>
+    <select id="fitSelect">
+      <option value="cover" selected>Обрезка по центру (текущий)</option>
+      <option value="stretch">Растянуть на весь кадр</option>
+      <option value="fit">Подогнать с полосами (без обрезки)</option>
     </select>
 
     <label class="btn-file file-btn">
@@ -75,6 +89,7 @@
 <script>
 const SERVICE_UUID = '4fafc201-1fb5-459e-8fcc-c5c9c331914b';
 const CHAR_UUID    = 'beb5483e-36e1-4688-b7f5-ea07361b26a8';
+const MAX_WIRE_DIM = 160;
 
 let bleChar = null;
 let isSending = false;
@@ -87,17 +102,25 @@ const ctx = cv.getContext('2d', { willReadFrequently: true });
 const statusEl = document.getElementById('status');
 const btnConnect = document.getElementById('btnConnect');
 const resSelect = document.getElementById('resSelect');
+const fitSelect = document.getElementById('fitSelect');
 const vid = document.getElementById('vid');
+
+const downCanvas = document.createElement('canvas');
+const downCtx = downCanvas.getContext('2d', { willReadFrequently: true });
 
 function setStatus(txt) { statusEl.textContent = txt; }
 
-function getTargetSize() {
+function getCanvasSize() {
   const s = parseInt(resSelect.value, 10) || 80;
   if (cv.width !== s || cv.height !== s) {
     cv.width = s;
     cv.height = s;
   }
   return s;
+}
+
+function getWireSize(canvasSize) {
+  return Math.min(canvasSize, MAX_WIRE_DIM);
 }
 
 btnConnect.onclick = async () => {
@@ -113,6 +136,7 @@ btnConnect.onclick = async () => {
     });
     device.addEventListener('gattserverdisconnected', () => {
       bleChar = null;
+      isSending = false;
       btnConnect.classList.remove('connected');
       btnConnect.textContent = '1. Подключить BELLONTIS-TV';
       setStatus('Устройство отключено');
@@ -121,10 +145,12 @@ btnConnect.onclick = async () => {
     const server = await device.gatt.connect();
     const service = await server.getPrimaryService(SERVICE_UUID);
     bleChar = await service.getCharacteristic(CHAR_UUID);
+    isSending = false;
     btnConnect.classList.add('connected');
     btnConnect.textContent = 'Подключено: BELLONTIS-TV';
     setStatus('Готово! Выбери GIF, фото или камеру.');
   } catch (e) {
+    isSending = false;
     setStatus('Ошибка: ' + e.message);
   }
 };
@@ -147,22 +173,55 @@ document.getElementById('btnStop').onclick = () => {
   setStatus('Трансляция остановлена');
 };
 
-function drawCenterCrop(source, sw, sh, size) {
-  const crop = Math.min(sw, sh);
-  const sx = (sw - crop) / 2;
-  const sy = (sh - crop) / 2;
-  ctx.drawImage(source, sx, sy, crop, crop, 0, 0, size, size);
+function drawWithFitMode(source, sw, sh, size, mode) {
+  ctx.save();
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, size, size);
+
+  const highRes = size >= 240;
+  ctx.imageSmoothingEnabled = highRes;
+  ctx.imageSmoothingQuality = highRes ? 'high' : 'low';
+
+  if (mode === 'stretch') {
+    ctx.drawImage(source, 0, 0, sw, sh, 0, 0, size, size);
+  } else if (mode === 'fit') {
+    const scale = Math.min(size / sw, size / sh);
+    const dw = Math.round(sw * scale);
+    const dh = Math.round(sh * scale);
+    const dx = Math.floor((size - dw) / 2);
+    const dy = Math.floor((size - dh) / 2);
+    ctx.drawImage(source, 0, 0, sw, sh, dx, dy, dw, dh);
+  } else {
+    const crop = Math.min(sw, sh);
+    const sx = (sw - crop) / 2;
+    const sy = (sh - crop) / 2;
+    ctx.drawImage(source, sx, sy, crop, crop, 0, 0, size, size);
+  }
+
+  ctx.restore();
 }
 
-// Упаковка текущего canvas в RGB565 (Big-Endian)
-function packCanvasRgb565(size) {
-  const imgData = ctx.getImageData(0, 0, size, size).data;
-  const buf = new Uint8Array(size * size * 2);
+function packCanvasRgb565(canvasSize, wireSize) {
+  let srcData;
+  if (canvasSize === wireSize) {
+    srcData = ctx.getImageData(0, 0, canvasSize, canvasSize).data;
+  } else {
+    if (downCanvas.width !== wireSize || downCanvas.height !== wireSize) {
+      downCanvas.width = wireSize;
+      downCanvas.height = wireSize;
+    }
+    downCtx.imageSmoothingEnabled = true;
+    downCtx.imageSmoothingQuality = 'high';
+    downCtx.drawImage(cv, 0, 0, canvasSize, canvasSize, 0, 0, wireSize, wireSize);
+    srcData = downCtx.getImageData(0, 0, wireSize, wireSize).data;
+  }
+
+  const buf = new Uint8Array(wireSize * wireSize * 2);
   let p = 0;
-  for (let i = 0; i < imgData.length; i += 4) {
-    const r = imgData[i];
-    const g = imgData[i + 1];
-    const b = imgData[i + 2];
+  for (let i = 0; i < srcData.length; i += 4) {
+    const r = srcData[i];
+    const g = srcData[i + 1];
+    const b = srcData[i + 2];
     const rgb565 = ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
     buf[p++] = (rgb565 >> 8) & 0xFF;
     buf[p++] = rgb565 & 0xFF;
@@ -170,37 +229,51 @@ function packCanvasRgb565(size) {
   return buf;
 }
 
-// Быстрая отправка готового RGB565-буфера по BLE
-async function sendRgb565Buffer(buf, size) {
+async function sendRgb565Buffer(buf, wireSize) {
   if (!bleChar || isSending) return;
   isSending = true;
-  try {
-    // 6-байтовый заголовок: "FRAM" + W + H
-    await bleChar.writeValueWithoutResponse(new Uint8Array([70, 82, 65, 77, size, size]));
 
-    const CHUNK = 480;
+  const withTimeout = (promise, ms = 2500) =>
+    Promise.race([
+      promise,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('BLE timeout')), ms))
+    ]);
+
+  try {
+    await withTimeout(bleChar.writeValueWithoutResponse(new Uint8Array([70, 82, 65, 77, wireSize, wireSize])));
+    await new Promise(r => setTimeout(r, 8));
+
+    const CHUNK = 240;
     let pktCount = 0;
     for (let offset = 0; offset < buf.length; offset += CHUNK) {
       const slice = buf.subarray(offset, offset + CHUNK);
-      await bleChar.writeValueWithoutResponse(slice);
+      await withTimeout(bleChar.writeValueWithoutResponse(slice));
       pktCount++;
-      // Микро-уступка каждые 6 пакетов, чтобы не переполнять очередь GATT на Android
-      if (pktCount % 6 === 0) {
-        await new Promise(r => setTimeout(r, 2));
+      if (pktCount % 3 === 0) {
+        await new Promise(r => setTimeout(r, 6));
       }
     }
   } catch (e) {
     console.warn('BLE err:', e);
+    if (String(e.message).includes('GATT') || String(e.message).includes('Disconnected')) {
+      bleChar = null;
+      btnConnect.classList.remove('connected');
+      btnConnect.textContent = '1. Подключить BELLONTIS-TV';
+      setStatus('Связь оборвалась — нажми Подключить снова');
+    } else if (String(e.message).includes('timeout')) {
+      setStatus('Таймаут пакета — пробуем следующий кадр');
+    }
   } finally {
     isSending = false;
   }
 }
 
-// Загрузка картинок и GIF с реальным таймингом и пропуском кадров
 document.getElementById('fileInput').onchange = async (e) => {
   const file = e.target.files[0];
   if (!file) return;
   stopAll();
+
+  const currentMode = fitSelect.value;
 
   if (file.type === 'image/gif' && 'ImageDecoder' in window) {
     try {
@@ -210,23 +283,31 @@ document.getElementById('fileInput').onchange = async (e) => {
       await decoder.tracks.ready;
       const frameCount = decoder.tracks.selectedTrack.frameCount;
 
-      // Предварительно собираем тайминги и RGB565-кадры для мгновенной отдачи без лагов
-      let currentSize = getTargetSize();
+      let currentSize = getCanvasSize();
+      let currentWire = getWireSize(currentSize);
+      const keepFullCache = currentSize <= 80 && frameCount <= 100;
       const frames = [];
       let totalDurationMs = 0;
 
       for (let i = 0; i < frameCount; i++) {
         const res = await decoder.decode({ frameIndex: i });
-        drawCenterCrop(res.image, res.image.displayWidth, res.image.displayHeight, currentSize);
         const durMs = Math.max(16, (res.image.duration || 100000) / 1000);
+        if (keepFullCache) {
+          drawWithFitMode(res.image, res.image.displayWidth, res.image.displayHeight, currentSize, currentMode);
+          frames.push({
+            startMs: totalDurationMs,
+            endMs: totalDurationMs + durMs,
+            rgb565: packCanvasRgb565(currentSize, currentWire),
+            imgData: ctx.getImageData(0, 0, currentSize, currentSize)
+          });
+        } else {
+          frames.push({
+            index: i,
+            startMs: totalDurationMs,
+            endMs: totalDurationMs + durMs
+          });
+        }
         res.image.close();
-
-        frames.push({
-          startMs: totalDurationMs,
-          endMs: totalDurationMs + durMs,
-          rgb565: packCanvasRgb565(currentSize),
-          imgData: ctx.getImageData(0, 0, currentSize, currentSize)
-        });
         totalDurationMs += durMs;
       }
 
@@ -240,13 +321,11 @@ document.getElementById('fileInput').onchange = async (e) => {
       const stepGif = async () => {
         if (!streamActive) return;
 
-        // Если пользователь сменил разрешение на лету — перезапускаем выбор
-        if (getTargetSize() !== currentSize) {
+        if (getCanvasSize() !== currentSize || fitSelect.value !== currentMode) {
           document.getElementById('fileInput').dispatchEvent(new Event('change'));
           return;
         }
 
-        // Вычисляем какой кадр должен показываться в ЭТУ миллисекунду
         const elapsed = (performance.now() - startTime) % totalDurationMs;
         let targetIdx = 0;
         for (let i = 0; i < frames.length; i++) {
@@ -256,21 +335,33 @@ document.getElementById('fileInput').onchange = async (e) => {
           }
         }
 
-        // Показываем на превью в телефоне всегда плавно
-        ctx.putImageData(frames[targetIdx].imgData, 0, 0);
-
-        // На часы шлём только если BLE свободен и кадр сменился (лишние кадры пропускаются!)
-        if (bleChar && !isSending && targetIdx !== lastSentIdx) {
-          lastSentIdx = targetIdx;
-          sendRgb565Buffer(frames[targetIdx].rgb565, currentSize).then(() => {
+        if (keepFullCache) {
+          ctx.putImageData(frames[targetIdx].imgData, 0, 0);
+          if (bleChar && !isSending && targetIdx !== lastSentIdx) {
+            lastSentIdx = targetIdx;
+            await sendRgb565Buffer(frames[targetIdx].rgb565, currentWire);
             sentFrames++;
             const now = performance.now();
             if (now - fpsTimer >= 1000) {
-              setStatus(`GIF ${currentSize}×${currentSize} | На часы: ${sentFrames} FPS`);
+              setStatus(`GIF ${currentSize}→${currentWire} | ${sentFrames} FPS`);
               sentFrames = 0;
               fpsTimer = now;
             }
-          });
+          }
+        } else if (bleChar && !isSending && targetIdx !== lastSentIdx) {
+          lastSentIdx = targetIdx;
+          const res = await decoder.decode({ frameIndex: targetIdx });
+          drawWithFitMode(res.image, res.image.displayWidth, res.image.displayHeight, currentSize, currentMode);
+          res.image.close();
+          const buf = packCanvasRgb565(currentSize, currentWire);
+          await sendRgb565Buffer(buf, currentWire);
+          sentFrames++;
+          const now = performance.now();
+          if (now - fpsTimer >= 1000) {
+            setStatus(`GIF ${currentSize}→${currentWire} | ${sentFrames} FPS`);
+            sentFrames = 0;
+            fpsTimer = now;
+          }
         }
 
         loopHandle = requestAnimationFrame(stepGif);
@@ -284,28 +375,26 @@ document.getElementById('fileInput').onchange = async (e) => {
     }
   }
 
-  // Обычная статичная картинка -> автоматически ставим 120x120 для чёткости
-  resSelect.value = '120';
-  const size = getTargetSize();
+  const size = getCanvasSize();
+  const wire = getWireSize(size);
   const img = new Image();
   img.onload = async () => {
-    drawCenterCrop(img, img.width, img.height, size);
-    setStatus('Отправка фото 120×120...');
-    const buf = packCanvasRgb565(size);
-    await sendRgb565Buffer(buf, size);
-    setStatus('Фото отправлено (120×120)!');
+    drawWithFitMode(img, img.width, img.height, size, currentMode);
+    setStatus(`Отправка фото (${size}→${wire})...`);
+    const buf = packCanvasRgb565(size, wire);
+    await sendRgb565Buffer(buf, wire);
+    setStatus(`Фото отправлено (${size}→${wire})!`);
     URL.revokeObjectURL(img.src);
   };
   img.src = URL.createObjectURL(file);
 };
 
-// Камера: захватывает самый свежий кадр сразу после отправки предыдущего (максимум FPS без лага)
 async function startCamera(facingMode) {
   stopAll();
   try {
     setStatus('Запуск камеры...');
     camStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: facingMode, width: { ideal: 240 }, height: { ideal: 240 }, frameRate: { ideal: 30 } },
+      video: { facingMode: facingMode, width: { ideal: 480 }, height: { ideal: 480 }, frameRate: { ideal: 30 } },
       audio: false
     });
     vid.srcObject = camStream;
@@ -317,16 +406,18 @@ async function startCamera(facingMode) {
 
     const loopCam = async () => {
       if (!streamActive) return;
-      const size = getTargetSize();
+      const size = getCanvasSize();
+      const wire = getWireSize(size);
+      const mode = fitSelect.value;
       if (vid.videoWidth > 0) {
-        drawCenterCrop(vid, vid.videoWidth, vid.videoHeight, size);
+        drawWithFitMode(vid, vid.videoWidth, vid.videoHeight, size, mode);
         if (bleChar && !isSending) {
-          const buf = packCanvasRgb565(size);
-          await sendRgb565Buffer(buf, size);
+          const buf = packCanvasRgb565(size, wire);
+          await sendRgb565Buffer(buf, wire);
           sentFrames++;
           const now = performance.now();
           if (now - fpsTimer >= 1000) {
-            setStatus(`Камера ${size}×${size} | ${sentFrames} FPS`);
+            setStatus(`Камера ${size}→${wire} | ${sentFrames} FPS`);
             sentFrames = 0;
             fpsTimer = now;
           }
